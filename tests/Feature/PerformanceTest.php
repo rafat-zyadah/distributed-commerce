@@ -30,7 +30,7 @@ class PerformanceTest extends TestCase
         $listEtag = (string) $list->headers->get('ETag');
 
         $this->assertStringStartsWith('W/"', $listEtag);
-        $list->assertHeader('Cache-Control', 'private, no-cache');
+              $this->assertEqualsCanonicalizing(['no-cache', 'private'], array_map('trim', explode(',', (string) $list->headers->get('Cache-Control'))));
         $this->assertStringContainsString('Authorization', (string) $list->headers->get('Vary'));
         $this->assertRevalidated('/api/v1/products', $listEtag);
 
@@ -122,10 +122,10 @@ class PerformanceTest extends TestCase
         $headers = $this->bearer($customer);
 
         $this->makeOrders($customer, $product, 2);
-        $few = count($this->queriesDuring(fn () => $this->getJson('/api/v1/orders', $headers)->assertOk()));
+        $few = count($this->queriesDuring(fn () => $this->getFresh('/api/v1/orders', $headers)->assertOk()));
 
         $this->makeOrders($customer, $product, 10);
-        $many = count($this->queriesDuring(fn () => $this->getJson('/api/v1/orders', $headers)->assertOk()));
+        $many = count($this->queriesDuring(fn () => $this->getFresh('/api/v1/orders', $headers)->assertOk()));
 
         $this->assertSame($few, $many, 'The order list must not run one query per order.');
     }
@@ -161,9 +161,14 @@ class PerformanceTest extends TestCase
      * The app is reused between requests within one test, and the JWT guard keeps the last
      * user it saw. Forget it first, so a request without a token is really a guest.
      */
-    private function getFresh(string $uri, array $headers = []): TestResponse
+        private function getFresh(string $uri, array $headers = []): TestResponse
     {
         $this->app['auth']->forgetGuards();
+
+        // The JWT object keeps the last token it read, and the guard reads that token before the request's header.
+        if ($this->app->bound('tymon.jwt')) {
+            $this->app['tymon.jwt']->unsetToken();
+        }
 
         return $this->getJson($uri, $headers);
     }

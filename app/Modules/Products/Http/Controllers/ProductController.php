@@ -202,7 +202,7 @@ class ProductController extends Controller
     private function cachedResponse(Request $request, string $name, array $params, Closure $load): HttpResponse
     {
         if (! $this->catalog->enabled()) {
-            return response()->json($load());
+                       return response()->json($load())->header('Cache-Control', 'no-store, private');
         }
 
         $version = $this->catalog->version();

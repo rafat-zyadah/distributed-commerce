@@ -74,6 +74,18 @@ RabbitMQ يعطي كل رسالة لعامل واحد فقط. لكن نفس ال
 - **خدمة المخزون** تحفظ المخزون في ملف SQLite على قرصها. ثلاث نسخ منها تعني ثلاثة مخازن مختلفة، وهذا بالضبط نوع المشكلة الذي يتحدث عنه المتطلب. توسيعها يحتاج قاعدة بيانات مشتركة.
 - **nginx وReverb وMySQL الأساسية** نسخة واحدة من كل منها، فتوقف أي واحد يوقف جزءاً من النظام.
 
+## ما يُحفظ داخل النسخة: الذاكرة، والملفات، والقرص
+
+جرّبنا عبر nginx والنسخ الثلاث: تصفح المنتجات، والتسجيل، ودخول الأدمن، وإضافة منتج، وتقديم طلب، وبريد التأكيد (سكربتا k6). وحد محاولات الدخول خلف nginx جرّبناه في `ScalingTest`.
+
+| المكان | ماذا فحصنا | النتيجة |
+|---|---|---|
+| الذاكرة | PHP داخل Apache يبدأ كل طلب من الصفر، فلا يبقى شيء في ذاكرة النسخة بين طلب وآخر. والكاش والأقفال وحد الدخول وقائمة التوكنات الملغاة في Redis، لا في ذاكرة النسخة | سليم |
+| الملفات | سجلات Laravel كانت تُكتب في `storage/logs` داخل كل حاوية | المشكلة 5، أصلحناها بـ `LOG_CHANNEL=stderr` |
+| القرص | صور المنتجات في `storage/app/public` | على volume مشترك، فالصورة المرفوعة عبر نسخة تظهر من كل النسخ |
+| القرص | ملف SQLite لخدمة المخزون | لذلك لم نوسّع هذه الخدمة (انظر أعلاه) |
+| الجلسات | `SESSION_DRIVER=database` | في MySQL، والـ API لا يستخدم الجلسات أصلاً |
+
 ## الإثبات
 
 **1. التشغيل:**
@@ -112,7 +124,16 @@ docker compose exec db mysql -uroot -proot ecommerce -e "SELECT sent_by, COUNT(*
 ```
 المتوقع: الرسائل موزعة على `worker-1` و`worker-2` و`worker-3`، وعدد الرسائل يساوي عدد الطلبات المختلفة.
 
-**6. نفس الرسالة 3 مرات تعطي بريداً واحداً:** خذ رقم آخر طلب أُرسل بريده في الخطوة 5:
+**6. إيقاف عامل أثناء العمل:**
+```powershell
+docker compose stop worker2
+k6 run -e ORDERS=15 loadtest/k6/orders.js
+docker compose exec db mysql -uroot -proot ecommerce -e "SELECT sent_by, COUNT(*) AS emails FROM order_confirmations WHERE sent_at > NOW() - INTERVAL 3 MINUTE GROUP BY sent_by;"
+docker compose start worker2
+```
+المتوقع: 15 بريداً، كلها من `worker-1` و`worker-3`، ولا شيء من `worker-2`.
+
+**7. نفس الرسالة 3 مرات تعطي بريداً واحداً:** خذ رقم آخر طلب أُرسل بريده:
 ```powershell
 docker compose exec db mysql -uroot -proot ecommerce -e "SELECT MAX(order_id) FROM order_confirmations;"
 ```
@@ -123,16 +144,20 @@ docker compose logs worker worker2 worker3 | Select-String "Order #123:"
 ```
 المتوقع: خلال 30 ثانية تقريباً تظهر 3 أسطر `duplicate ignored`، ولا بريد جديد. وقد يظهر قبلها سطر `being sent by another worker`: هذا عامل وجد القفل مأخوذاً، فأعاد الرسالة للطابور.
 
-**7. الاختبارات** (على `ecommerce_test` فقط):
+**8. الاختبارات** (على `ecommerce_test` فقط):
 ```powershell
-docker compose run --rm -e DB_DATABASE=ecommerce_test app sh -c "composer install -q --no-interaction && php artisan test --filter=ScalingTest"
+docker compose run --rm -e DB_DATABASE=ecommerce_test app sh -c "touch .env && composer install -q --no-interaction && php artisan test --filter=ScalingTest"
 ```
 
 ## النتائج
 
 | التشغيل | الطلبات | الفاشلة | app-1 | app-2 | app-3 | أعاد nginx إرسالها |
 |---|---|---|---|---|---|---|
-| الثلاث نسخ تعمل | | | | | | |
-| إيقاف app2 أثناء الاختبار | | | | | | |
 | الثلاث نسخ تعمل | 500 | 0 | 166 | 167 | 167 | 0 |
 | إيقاف app2 أثناء الاختبار | 500 | 0 | 229 | 41 | 230 | 2 |
+
+- **إيقاف app2:** الطلبان اللذان أعاد nginx إرسالهما ذهبا أولاً إلى `app2` فرجع `502`، ثم إلى `app-3` فرجع `200`. وفي السجل: `upstream_status=502, 200`.
+- **العمّال الثلاثة:** 30 طلباً، و30 بريداً لـ30 طلباً مختلفاً: `worker-1` (7)، و`worker-2` (12)، و`worker-3` (11).
+- **إيقاف worker2:** 15 طلباً، و15 بريداً: `worker-1` (6)، و`worker-3` (9)، ولا شيء من `worker-2`. العاملان الباقيان أكملا العمل، ولم يضع أي بريد.
+- **نفس الرسالة 3 مرات (الطلب 100030):** 3 أسطر `duplicate ignored`، ولا بريد جديد.
+- **الاختبارات:** `ScalingTest`: `4 passed`.

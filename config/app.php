@@ -30,6 +30,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Instance Name
+    |--------------------------------------------------------------------------
+    |
+    | Requirement 5: the name of this copy of the app (app-1, app-2, worker-3...),
+    | set per container in docker-compose.yml. Sent as X-Served-By and recorded
+    | with each confirmation email.
+    |
+    */
+
+    'instance' => env('APP_INSTANCE', gethostname() ?: 'unknown'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Application Debug Mode
     |--------------------------------------------------------------------------
     |

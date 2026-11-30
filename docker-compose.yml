@@ -1,118 +1,210 @@
+# Requirement 5 (scaling): nginx is the only entry point (port 8000) and spreads requests
+# over three app instances (app, app2, app3). Three workers (worker, worker2, worker3)
+# read the same RabbitMQ queue. See SCALING.md.
+
+# Settings shared by the three app instances.
+x-app-environment: &app-environment
+  # MySQL
+  DB_CONNECTION: mysql
+  DB_HOST: db
+  DB_PORT: 3306
+  DB_DATABASE: ecommerce
+  DB_USERNAME: ecommerce
+  DB_PASSWORD: secret
+
+  # Read Replica
+  DB_READ_HOST: db-replica
+  DB_READ_PORT: 3306
+  PERF_CACHE_ENABLED: "${PERF_CACHE_ENABLED:-true}"
+  PERF_REPLICA_ENABLED: "${PERF_REPLICA_ENABLED:-false}"
+
+  # Redis: the cache, locks, login rate limits and the JWT blacklist are shared by every instance
+  CACHE_STORE: redis
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+
+  # Inventory gRPC
+  INVENTORY_GRPC_HOST: inventory:50051
+
+  # RabbitMQ
+  QUEUE_CONNECTION: rabbitmq
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_USER: app
+  RABBITMQ_PASSWORD: secret
+
+  # Laravel Reverb
+  BROADCAST_CONNECTION: reverb
+  REVERB_HOST: reverb
+  REVERB_PORT: 8080
+  REVERB_SCHEME: http
+
+  # Logs go to the container output, so `docker compose logs` shows every instance together
+  LOG_CHANNEL: stderr
+
+x-app-depends-on: &app-depends-on
+  db:
+    condition: service_healthy
+  db-replica:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+
+x-app: &app
+  build: .
+
+  env_file:
+    - .env
+
+  # --isolated: the instances start together, and only the one holding a lock in Redis
+  # runs the migrations. Without it, two instances run the same migration at once.
+  command: >
+    sh -c "php artisan migrate --force --isolated &&
+    (php artisan storage:link || true) &&
+    apache2-foreground"
+
+  # One shared volume, so an image uploaded through one instance is served by all three
+  volumes:
+    - product-images:/var/www/html/storage/app/public
+
+  # Not published on the host: clients reach the instances only through nginx
+  expose:
+    - "80"
+
+  healthcheck:
+    test: ["CMD", "php", "-r", "exit(@file_get_contents('http://localhost/up') === false ? 1 : 0);"]
+    interval: 5s
+    timeout: 3s
+    retries: 30
+    start_period: 30s
+
+  depends_on: *app-depends-on
+
+  restart: unless-stopped
+
+# Settings shared by the three queue workers.
+x-worker-environment: &worker-environment
+  # MySQL
+  DB_CONNECTION: mysql
+  DB_HOST: db
+  DB_PORT: 3306
+  DB_DATABASE: ecommerce
+  DB_USERNAME: ecommerce
+  DB_PASSWORD: secret
+
+  # Redis (also holds the lock that stops two workers sending the same email)
+  CACHE_STORE: redis
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+
+  # RabbitMQ
+  QUEUE_CONNECTION: rabbitmq
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_USER: app
+  RABBITMQ_PASSWORD: secret
+
+  # Laravel Reverb
+  BROADCAST_CONNECTION: reverb
+  REVERB_HOST: reverb
+  REVERB_PORT: 8080
+  REVERB_SCHEME: http
+
+  LOG_CHANNEL: stderr
+
+x-worker: &worker
+  build: .
+
+  command: >
+    php artisan queue:work rabbitmq
+    --queue=emails
+    --tries=5
+    --timeout=45
+    --sleep=3
+
+  env_file:
+    - .env
+
+  # Start after app is healthy, so the migrations (order_confirmations) have run
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    app:
+      condition: service_healthy
+
+  restart: unless-stopped
 
 services:
-  # Laravel Application
-  app:
-    build: .
+  # Load balancer: round robin over app, app2 and app3 (docker/nginx/default.conf)
+  nginx:
+    image: nginx:1.28-alpine
+
     ports:
       - "8000:80"
 
-    env_file:
-      - .env
-
-    environment:
-      # MySQL
-      DB_CONNECTION: mysql
-      DB_HOST: db
-      DB_PORT: 3306
-      DB_DATABASE: ecommerce
-      DB_USERNAME: ecommerce
-      DB_PASSWORD: secret
-
-      # Read Replica
-      DB_READ_HOST: db-replica
-      DB_READ_PORT: 3306
-      PERF_CACHE_ENABLED: "${PERF_CACHE_ENABLED:-true}"
-      PERF_REPLICA_ENABLED: "${PERF_REPLICA_ENABLED:-false}"
-
-      # Redis
-      CACHE_STORE: redis
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-
-      # Inventory gRPC
-      INVENTORY_GRPC_HOST: inventory:50051
-
-      # RabbitMQ
-      QUEUE_CONNECTION: rabbitmq
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_USER: app
-      RABBITMQ_PASSWORD: secret
-
-      # Laravel Reverb
-      BROADCAST_CONNECTION: reverb
-      REVERB_HOST: reverb
-      REVERB_PORT: 8080
-      REVERB_SCHEME: http
-
-    command: >
-      sh -c "php artisan migrate --force &&
-      (php artisan storage:link || true) &&
-      apache2-foreground"
-
     volumes:
-      - product-images:/var/www/html/storage/app/public
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
 
     depends_on:
-      db:
-        condition: service_healthy
-      db-replica:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-
-  # Queue Worker
-  worker:
-    build: .
-
-    command: >
-      php artisan queue:work rabbitmq
-      --queue=emails
-      --tries=5
-      --timeout=45
-      --sleep=3
-
-    env_file:
-      - .env
-
-    environment:
-      # MySQL
-      DB_CONNECTION: mysql
-      DB_HOST: db
-      DB_PORT: 3306
-      DB_DATABASE: ecommerce
-      DB_USERNAME: ecommerce
-      DB_PASSWORD: secret
-
-      # Redis
-      CACHE_STORE: redis
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-
-      # RabbitMQ
-      QUEUE_CONNECTION: rabbitmq
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_USER: app
-      RABBITMQ_PASSWORD: secret
-
-      # Laravel Reverb
-      BROADCAST_CONNECTION: reverb
-      REVERB_HOST: reverb
-      REVERB_PORT: 8080
-      REVERB_SCHEME: http
-
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      - app
+      - app2
+      - app3
 
     restart: unless-stopped
+
+  # Laravel application, instance 1 of 3. The service keeps the name "app",
+  # so `docker compose exec app php artisan ...` works as before.
+  app:
+    <<: *app
+    environment:
+      <<: *app-environment
+      APP_INSTANCE: app-1
+
+  # Instances 2 and 3 start after instance 1 is healthy (migrations done)
+  app2:
+    <<: *app
+    environment:
+      <<: *app-environment
+      APP_INSTANCE: app-2
+    depends_on:
+      <<: *app-depends-on
+      app:
+        condition: service_healthy
+
+  app3:
+    <<: *app
+    environment:
+      <<: *app-environment
+      APP_INSTANCE: app-3
+    depends_on:
+      <<: *app-depends-on
+      app:
+        condition: service_healthy
+
+  # Queue workers: three consumers of the same "emails" queue
+  worker:
+    <<: *worker
+    environment:
+      <<: *worker-environment
+      APP_INSTANCE: worker-1
+
+  worker2:
+    <<: *worker
+    environment:
+      <<: *worker-environment
+      APP_INSTANCE: worker-2
+
+  worker3:
+    <<: *worker
+    environment:
+      <<: *worker-environment
+      APP_INSTANCE: worker-3
 
   # Laravel Reverb - Real-time WebSocket Server
   reverb:

@@ -1,6 +1,6 @@
-
 <?php
 
+use App\Http\Middleware\AddServedByHeader;
 use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\SecurityHeaders;
 use Illuminate\Auth\AuthenticationException;
@@ -26,6 +26,14 @@ return Application::configure(basePath: dirname(__DIR__))
         ]
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Requirement 5: requests reach the app through nginx. Trust it, so the client IP
+        // (login rate limit, logs) is the real client and not nginx. The instances are not
+        // published on the host, and nginx overwrites X-Forwarded-For, so it cannot be spoofed.
+        $middleware->trustProxies(at: '*');
+
+        // Requirement 5: every response names the instance that served it.
+        $middleware->append(AddServedByHeader::class);
+
         $middleware->api(append: [
             SecurityHeaders::class,
         ]);
